@@ -1,0 +1,451 @@
+
+"""REALISTIC SPIDER
+Move mouse: crawl | Hold LEFT click: sprint | RIGHT click (hold): shoot webs
+Space: clear webs | Esc: quit
+
+The shapes are created once on the turtle canvas and only moved each frame.
+Redrawing with turtle pens every frame would be far too slow.
+"""
+import math
+import random
+import sys
+import time
+import tkinter
+import turtle
+
+if sys.platform == "win32":
+    import ctypes
+    ctypes.windll.winmm.timeBeginPeriod(1)
+
+WALK, SPRINT = 330, 780
+FRAME = 1 / 144
+SIZE = 0.55
+FEMUR, TIBIA = 82 * SIZE, 78 * SIZE
+WEB_LIFE = 0.35
+BG = "black"
+
+screen = turtle.Screen()
+screen.setup(1200, 800)
+screen.bgcolor(BG)
+screen.title("Spider - left: sprint, right: web")
+screen.tracer(0)
+cv = screen.getcanvas()
+
+
+def line(color, width, **kw):
+    return cv.create_line(0, 0, 0, 0, fill=color, width=width, capstyle="round", **kw)
+
+
+def poly(color, outline="", width=1):
+    return cv.create_polygon(0, 0, 0, 0, 0, 0, fill=color, outline=outline,
+                             width=width, smooth=True)
+
+
+def dot(color):
+    return cv.create_oval(0, 0, 0, 0, fill=color, outline="")
+
+
+def place_dot(item, p, r):
+    cv.coords(item, p[0] - r, p[1] - r, p[0] + r, p[1] + r)
+
+
+def mouse():
+    return (cv.canvasx(cv.winfo_pointerx() - cv.winfo_rootx()),
+            cv.canvasy(cv.winfo_pointery() - cv.winfo_rooty()))
+
+
+class Segment:
+    """One leg bone: dark edge, lighter core and bristles."""
+
+    def __init__(self, width, hairs):
+        self.width = width
+        self.hairs = [(line("white", 1), (i + 1) / (hairs + 1), 1 if i % 2 else -1,
+                       random.uniform(4, 8) * SIZE) for i in range(hairs)]
+        self.edge = line("black", width * SIZE + 3)
+        self.core = line("white", width * SIZE)
+        self.shine = line("black", 1)
+
+    def move(self, a, b):
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        d = math.hypot(dx, dy) or 1
+        ux, uy = dx / d, dy / d
+
+        for item in (self.edge, self.core):
+            cv.coords(item, *a, *b)
+
+        cv.coords(self.shine, a[0] + dx * .2, a[1] + dy * .2,
+                  a[0] + dx * .75, a[1] + dy * .75)
+
+        for item, t, side, length in self.hairs:
+            x, y = a[0] + dx * t, a[1] + dy * t
+            sx, sy = -uy * side, ux * side
+            r = self.width * SIZE / 2
+            cv.coords(item, x + sx * r, y + sy * r,
+                      x + sx * (r + length) + ux * 4 * SIZE,
+                      y + sy * (r + length) + uy * 4 * SIZE)
+
+
+class Leg:
+    def __init__(self, spider, hip, rest, group):
+        self.spider, self.hip, self.rest, self.group = spider, hip, rest, group
+        self.foot = self.start = self.goal = spider.world(*rest)
+        self.t, self.duration = 1.0, 0.28
+        self.bones = [Segment(13, 7), Segment(10, 6), Segment(6, 4)]
+        self.knee, self.ankle = dot("white"), dot("white")
+
+    @property
+    def stepping(self):
+        return self.t < 1
+
+    def update(self, dt, may_step):
+        sp = self.spider
+        speed = math.hypot(sp.vx, sp.vy)
+
+        # Slower, more deliberate steps
+        duration = max(0.24, min(0.42, 110 * SIZE / (speed + 1)))
+
+        x, y = sp.world(*self.rest)
+        goal = (x + sp.vx * duration * 1.3,
+                y + sp.vy * duration * 1.3)
+
+        if self.stepping:
+            self.t = min(1, self.t + dt / self.duration)
+
+            # Smooth interpolation
+            s = self.t * self.t * (3 - 2 * self.t)
+
+            self.foot = tuple(
+                a + (b - a) * s
+                for a, b in zip(self.start, self.goal)
+            )
+            return
+
+        error = math.dist(self.foot, goal)
+        threshold = (55 if speed > 15 else 20) * SIZE
+
+        if may_step and error > threshold:
+            self.start = self.foot
+            self.goal = goal
+            self.t = 0.0
+            self.duration = duration
+
+    def draw(self):
+        hip = self.spider.world(*self.hip)
+        lift = math.sin(math.pi * self.t) if self.stepping else 0
+
+        bx, by = self.spider.x, self.spider.y
+
+        fx = self.foot[0] + (bx - self.foot[0]) * .1 * lift
+        fy = self.foot[1] + (by - self.foot[1]) * .1 * lift - 9 * SIZE * lift
+
+        ax, ay = fx + (hip[0] - fx) * .2, fy + (hip[1] - fy) * .2
+
+        # Inverse kinematics for the knee
+        dx, dy = ax - hip[0], ay - hip[1]
+        real = math.hypot(dx, dy) or 1
+
+        d = max(FEMUR - TIBIA + 1, min(real, FEMUR + TIBIA - 1))
+
+        ax, ay = hip[0] + dx / real * d, hip[1] + dy / real * d
+
+        base = math.atan2(dy, dx)
+        bend = math.acos(
+            (FEMUR ** 2 + d * d - TIBIA ** 2) / (2 * FEMUR * d)
+        )
+
+        knees = [
+            (hip[0] + FEMUR * math.cos(base + s * bend),
+             hip[1] + FEMUR * math.sin(base + s * bend))
+            for s in (1, -1)
+        ]
+
+        knee = max(knees, key=lambda k: math.dist(k, (bx, by)))
+        ankle, foot = (ax, ay), (fx, fy)
+
+        for bone, a, b in zip(
+            self.bones,
+            (hip, knee, ankle),
+            (knee, ankle, foot)
+        ):
+            bone.move(a, b)
+
+        place_dot(self.knee, knee, (6 + 2 * lift) * SIZE)
+        place_dot(self.ankle, ankle, 4 * SIZE)
+
+
+def oval_points(cx, rx, ry, n=18):
+    return [(cx + rx * math.cos(i * math.tau / n), ry * math.sin(i * math.tau / n))
+            for i in range(n)]
+
+
+class Spider:
+    def __init__(self):
+        self.x = self.y = self.vx = self.vy = 0.0
+        self.heading = -math.pi / 2
+        self.aim, self.aim_time = (0, 0), 0.0
+
+        hips = [(30, 15), (16, 20), (0, 20), (-14, 15)]
+        rests = [(155, 75), (75, 150), (-40, 158), (-142, 100)]
+
+        self.legs = [
+            Leg(self, (hx, hy * s), (rx, ry * s), (i + (s < 0)) % 2)
+            for i, ((hx, hy), (rx, ry)) in enumerate(zip(hips, rests))
+            for s in (1, -1)
+        ]
+        self.turn = 0
+
+        self.palps = [[Segment(9, 4), Segment(6, 3)]
+                      for _ in (0, 1)]
+
+        self.parts = []
+        self.hairs = []
+
+        def add(points, color, abdomen=False, outline="", width=1):
+            self.parts.append((poly(color, outline, width), points, abdomen))
+
+        add(oval_points(-105, 14, 7, 8), "white", True, "black")
+
+        for i in range(70):
+            a = i * math.tau / 70 + random.uniform(-.03, .03)
+            k = random.uniform(1.12, 1.32)
+            self.hairs.append((
+                line("white", 1),
+                (-58 + 46 * math.cos(a), 36 * math.sin(a)),
+                (-58 + 46 * k * math.cos(a) - 4, 36 * k * math.sin(a))
+            ))
+
+        add(oval_points(-58, 49, 39), "white", True, "black", 2)
+
+        add([(-25, 0), (-45, 8), (-60, 3), (-75, 12), (-95, 0),
+             (-75, -12), (-60, -3), (-45, -8)], "black", True)
+
+        for x, y in ((-48, 18), (-66, 21), (-82, 15)):
+            for s in (1, -1):
+                add([(px, py + y * s) for px, py in oval_points(x, 6, 4, 8)],
+                    "black", True)
+
+        add(oval_points(-14, 9, 8, 8), "white", outline="black")
+        add(oval_points(10, 33, 26), "white", outline="black", width=2)
+        add([(-10, 0), (7, 4), (22, 0), (7, -4)], "black")
+
+        for s in (1, -1):
+            add([(36, 3 * s), (49, 4 * s), (55, 12 * s), (43, 14 * s)],
+                "white", outline="black")
+            add([(52, 9 * s), (64, 8 * s), (66, 2 * s), (57, 7 * s)], "white")
+
+        eyes = [(33, 5, 4.5), (31, 13, 3), (25, 7, 2.5), (24, 16, 2)]
+
+        self.eyes = [
+            ((x, y * s), r, dot("black"), dot("white"))
+            for x, y, r in eyes for s in (1, -1)
+        ]
+
+    def world(self, lx, ly):
+        c, s = math.cos(self.heading), math.sin(self.heading)
+        return self.x + (lx * c - ly * s) * SIZE, self.y + (lx * s + ly * c) * SIZE
+
+    def update(self, dt, target, sprint):
+        dx, dy = target[0] - self.x, target[1] - self.y
+        dist = math.hypot(dx, dy)
+
+        want, speed = self.heading, 0.0
+        self.aim_time = max(0, self.aim_time - dt)
+
+        if dist > 70 * SIZE:
+            want = math.atan2(dy, dx)
+            speed = min(SPRINT if sprint else WALK,
+                        (dist - 70 * SIZE) * (7 if sprint else 3.5))
+        elif self.aim_time:
+            want = math.atan2(self.aim[1] - self.y, self.aim[0] - self.x)
+
+        diff = (want - self.heading + math.pi) % math.tau - math.pi
+        self.heading += diff * min(1, dt * (14 if sprint else 9))
+
+        speed *= max(.2, math.cos(diff))
+
+        ease = 1 - math.exp(-dt * 10)
+        self.vx += (math.cos(self.heading) * speed - self.vx) * ease
+        self.vy += (math.sin(self.heading) * speed - self.vy) * ease
+
+        self.x += self.vx * dt
+        self.y += self.vy * dt
+
+        busy = [
+            any(l.stepping for l in self.legs if l.group == g)
+            for g in (0, 1)
+        ]
+
+        if not any(busy):
+            self.turn ^= 1
+
+        for leg in self.legs:
+            leg.update(dt, leg.group == self.turn and not busy[1 - leg.group])
+
+    def draw(self, now):
+        for leg in self.legs:
+            leg.draw()
+
+        for s, (upper, lower) in zip((1, -1), self.palps):
+            wiggle = math.sin(now * 8 + s) * 4
+            elbow = self.world(56 + wiggle, 24 * s)
+            upper.move(self.world(30, 11 * s), elbow)
+            lower.move(elbow, self.world(78 - wiggle, 15 * s))
+
+        breathe = 1 + .03 * math.sin(now * 3)
+
+        def body(x, y, abdomen):
+            if abdomen:
+                x, y = -58 + (x + 58) * breathe, y * breathe
+            return self.world(x, y)
+
+        for item, a, b in self.hairs:
+            cv.coords(item, *body(*a, True), *body(*b, True))
+
+        for item, points, abdomen in self.parts:
+            cv.coords(item, *[v for p in points for v in body(*p, abdomen)])
+
+        for (x, y), r, eye, glint in self.eyes:
+            p = self.world(x, y)
+            r *= SIZE
+            place_dot(eye, p, r)
+            place_dot(glint, (p[0] - r * .3, p[1] - r * .3), r * .3)
+
+
+class Web:
+    SPEED = 3800
+
+    def __init__(self, start, target):
+        self.a, self.b = start, target
+        self.flight = max(.02, math.dist(start, target) / self.SPEED)
+        self.age, self.landed = 0.0, False
+        self.tag = f"web{id(self)}"
+        self.thread = line("white", 1, tags=("web", self.tag))
+        cv.tag_lower("web")
+
+    def strand(self, *points, width=1):
+        cv.create_line(*points, fill="white", width=width, tags=("web", self.tag))
+
+    def splat(self):
+        tx, ty = self.b
+        spin = random.random()
+        ends = []
+
+        for i in range(10):
+            a = spin + i * math.tau / 10 + random.uniform(-.15, .15)
+            r = random.uniform(22, 40)
+            ends.append((math.cos(a) * r, math.sin(a) * r))
+            self.strand(tx, ty, tx + ends[-1][0], ty + ends[-1][1])
+
+        for k in (.3, .55, .82):
+            pts = []
+            for (x1, y1), (x2, y2) in zip(ends, ends[1:] + ends[:1]):
+                pts += [
+                    tx + x1 * k, ty + y1 * k,
+                    tx + (x1 + x2) * k * .4, ty + (y1 + y2) * k * .4
+                ]
+            self.strand(*pts, pts[0], pts[1])
+
+        cv.tag_lower("web")
+
+    def update(self, dt):
+        self.age += dt
+
+        if not self.landed:
+            t = min(1, self.age / self.flight)
+            tip = tuple(a + (b - a) * t for a, b in zip(self.a, self.b))
+            cv.coords(self.thread, *self.a, *tip)
+
+            if t == 1:
+                self.landed = True
+                self.splat()
+
+        return self.age < self.flight + WEB_LIFE
+
+    def remove(self):
+        cv.delete(self.tag)
+
+
+webs = []
+spider = Spider()
+held = {"left": False, "right": False}
+last = time.perf_counter()
+cooldown = 0.0
+
+
+def shoot():
+    global cooldown
+    cooldown = .09
+    target = mouse()
+
+    spider.aim, spider.aim_time = target, .3
+
+    webs.append(Web(
+        spider.world(-108, 0)
+        if math.dist(target, (spider.x, spider.y)) < 90 * SIZE
+        else spider.world(62, 0),
+        target
+    ))
+
+    if len(webs) > 14:
+        webs.pop(0).remove()
+
+
+def press(button):
+    held[button] = True
+    if button == "right":
+        shoot()
+
+
+def clear():
+    while webs:
+        webs.pop().remove()
+
+
+right_buttons = [3]
+
+if cv.tk.call("tk", "windowingsystem") == "aqua":
+    right_buttons.append(2)
+
+for name, numbers in (("left", [1]), ("right", right_buttons)):
+    for n in numbers:
+        cv.bind(f"<ButtonPress-{n}>", lambda e, b=name: press(b))
+        cv.bind(f"<ButtonRelease-{n}>",
+                lambda e, b=name: held.update({b: False}))
+
+
+def frame():
+    global last, cooldown
+
+    start = time.perf_counter()
+    dt = max(.001, min(.04, start - last))
+    last = start
+
+    try:
+        spider.update(dt, mouse(), held["left"])
+
+        cooldown -= dt
+
+        if held["right"] and cooldown <= 0:
+            shoot()
+
+        for web in webs[:]:
+            if not web.update(dt):
+                web.remove()
+                webs.remove(web)
+
+        spider.draw(start)
+        screen.update()
+
+        spent = time.perf_counter() - start
+        screen.ontimer(frame, max(1, int((FRAME - spent) * 1000)))
+
+    except (turtle.Terminator, tkinter.TclError):
+        pass
+
+
+screen.onkey(clear, "space")
+screen.onkey(screen.bye, "Escape")
+screen.listen()
+
+frame()
+turtle.done()
